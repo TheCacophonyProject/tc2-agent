@@ -1,4 +1,5 @@
 use argh::FromArgs;
+use std::path::PathBuf;
 
 fn default_spi_speed_mhz() -> u32 {
     12
@@ -20,4 +21,8 @@ pub struct ModeConfig {
     /// medium power streaming, rather than telling it to erase them
     #[argh(switch)]
     pub(crate) offload_medium_power_duplicates: bool,
+
+    /// talk to an emulated RP2040 through this socket or device (e.g. a virtio-serial port) instead of over SPI and GPIO
+    #[argh(option)]
+    pub(crate) emulated_rp2040_path: Option<PathBuf>,
 }

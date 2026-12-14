@@ -17,15 +17,95 @@ use std::fmt::{Debug, Formatter};
 use std::io::{Cursor, Write};
 use std::ops::Add;
 use std::path::Path;
+use std::process::Command;
 use std::str::FromStr;
-use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::{fs, process};
 use sun_times::sun_times;
 use toml::Value;
 use toml::value::Offset;
 
-pub static TZ_FINDER: LazyLock<tzf_rs::DefaultFinder> = LazyLock::new(tzf_rs::DefaultFinder::new);
+/// The path of `tc2-tzlookup`, the helper program that finds the timezone at a location. It can
+/// be overridden with the `TC2_TZLOOKUP` environment variable.
+const TZLOOKUP: &str = "/usr/bin/tc2-tzlookup";
+
+/// Where the result of the last timezone lookup is saved, so the lookup can be skipped when the
+/// location hasn't changed. It's only a cache, so it's safe to delete.
+const TIMEZONE_CACHE: &str = "/var/cache/tc2-agent/timezone";
+
+/// The name of the timezone at a location (e.g. `Pacific/Auckland`).
+///
+/// The lookup needs ~100MB of timezone data, so it runs in a short-lived `tc2-tzlookup` process
+/// rather than in the agent, and the result is cached in [`TIMEZONE_CACHE`].
+///
+/// If the helper fails, any cached answer is used (even a stale one), and failing that, the
+/// system's current timezone, so a missing helper never stops the agent starting.
+pub fn timezone_name(lng: f64, lat: f64) -> Result<String, String> {
+    let helper = std::env::var("TC2_TZLOOKUP").unwrap_or_else(|_| TZLOOKUP.to_string());
+    let cached = fs::read_to_string(TIMEZONE_CACHE).ok().and_then(|cached| {
+        let (key, name) = cached.split_once('\n')?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| (key.to_string(), name.to_string()))
+    });
+    let version = Command::new(&helper)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    // The location in the key is rounded to 4 decimal places (about 10m).
+    let key = format!("{} {lng:.4} {lat:.4}", version.as_deref().unwrap_or("unknown"));
+    if let Some((cached_key, name)) = &cached
+        && version.is_some()
+        && *cached_key == key
+    {
+        info!("Using the cached timezone '{name}' for the location");
+        return Ok(name.clone());
+    }
+    let started = std::time::Instant::now();
+    let looked_up = Command::new(&helper)
+        .arg(format!("{lat}"))
+        .arg(format!("{lng}"))
+        .output()
+        .map_err(|e| format!("Couldn't run {helper}: {e}"))
+        .and_then(|output| {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if output.status.success() && !name.is_empty() {
+                Ok(name)
+            } else {
+                Err(format!(
+                    "{helper} failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        });
+    match looked_up {
+        Ok(name) => {
+            info!("Looked up timezone '{name}' for the location in {:?}", started.elapsed());
+            if let Some(dir) = Path::new(TIMEZONE_CACHE).parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            if let Err(e) = fs::write(TIMEZONE_CACHE, format!("{key}\n{name}\n")) {
+                warn!("Couldn't cache the timezone lookup: {e}");
+            }
+            Ok(name)
+        }
+        Err(e) => match cached {
+            Some((_, name)) => {
+                warn!("{e}; using the cached timezone '{name}', which may be for another location");
+                Ok(name)
+            }
+            None => match localzone::get_local_zone() {
+                Some(name) => {
+                    warn!("{e}; using the system's current timezone '{name}'");
+                    Ok(name)
+                }
+                None => Err(format!("{e}; and the system's current timezone is unknown")),
+            },
+        },
+    }
+}
 
 fn default_constant_recorder() -> bool {
     false
@@ -949,8 +1029,8 @@ pub fn watch_local_config_file_changes(
                             warn!("Config updated");
 
                             let (lat, lng) = current_config.lat_lng();
-                            if let Err(e) =
-                                set_system_timezone(TZ_FINDER.get_tz_name(lng as f64, lat as f64))
+                            if let Err(e) = timezone_name(lng as f64, lat as f64)
+                                .and_then(|timezone| set_system_timezone(&timezone))
                             {
                                 error!("{e}");
                                 process::exit(1);

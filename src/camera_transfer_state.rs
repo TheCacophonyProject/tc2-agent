@@ -15,6 +15,7 @@ use crate::program_rp2040::{
     offload_erase_requested, program_rp2040,
 };
 use crate::recording_state::RecordingMode;
+use crate::rp2040_interface::TransferPort;
 use crate::rp2040_reset::{RP2040_RESET_TIMEOUT, Rp2040ResetRequest};
 use crate::save_audio::save_audio_file_to_disk;
 use crate::save_cptv::save_cptv_file_to_disk;
@@ -25,8 +26,6 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz::Pacific__Auckland;
 use crc::{CRC_16_XMODEM, Crc};
 use log::{error, info, warn};
-use rppal::gpio::Trigger;
-use rppal::spi::{BitOrder, Bus, Mode, Polarity, SlaveSelect, Spi};
 use rustbus::connection::Timeout;
 use rustbus::{DuplexConn, get_system_bus_path};
 use std::ops::Not;
@@ -114,7 +113,7 @@ impl TryFrom<u8> for ExtTransferMessage {
 pub fn enter_camera_transfer_loop(
     initial_config: DeviceConfig,
     mut dbus_conn: DuplexConn,
-    spi_speed_mhz: u32,
+    mut port: TransferPort,
     device_config_change_channel_rx: Receiver<DeviceConfig>,
     restart_rp2040_channel_tx: Sender<bool>,
     sig_term: Arc<AtomicBool>,
@@ -125,83 +124,6 @@ pub fn enter_camera_transfer_loop(
 ) {
     if offload_medium_power_duplicates {
         info!("Letting the rp2040 offload recordings already received by medium power streaming");
-    }
-    let spi_speed = spi_speed_mhz * 1_000_000;
-    // rPi3 can handle 12Mhz (@600Mhz), may need to back it off a little to have some slack.
-    let mut spi;
-    let attempts = 10;
-    let mut attempt = 0;
-    loop {
-        info!("Initialising SPI at {spi_speed_mhz}Mhz");
-
-        spi = match Spi::new(Bus::Spi0, SlaveSelect::Ss0, spi_speed, Mode::Mode3) {
-            Ok(spi) => spi,
-            Err(e) => {
-                if attempt == attempts - 1 {
-                    error!("Failed to get SPI0: {e}");
-                    process::exit(1);
-                }
-                error!("Failed to get SPI0: {e} trying again in 100ms");
-                sleep(Duration::from_millis(100));
-                attempt += 1;
-                continue;
-            }
-        };
-        break;
-    }
-    if spi.set_bits_per_word(8).is_err() {
-        error!("Failed to set SPI bits per word");
-        process::exit(1);
-    };
-    if spi.set_bit_order(BitOrder::MsbFirst).is_err() {
-        error!("Failed to set SPI output bit order");
-        process::exit(1);
-    };
-    if spi.set_ss_polarity(Polarity::ActiveLow).is_err() {
-        error!("Failed to set SPI SS polarity");
-        process::exit(1);
-    }
-    let gpio = match rppal::gpio::Gpio::new() {
-        Err(e) => {
-            error!("Failed to get GPIO: {e}");
-            process::exit(1);
-        }
-        Ok(gpio) => gpio,
-    };
-    let mut pin = match gpio.get(7) {
-        Ok(pin) => pin.into_input(),
-        Err(e) => {
-            error!(
-                "Failed to get pi ping interrupt pin ({e}), \
-                is 'dtoverlay=spi0-1cs,cs0_pin=8' set in your config.txt?"
-            );
-            process::exit(1);
-        }
-    };
-    pin.clear_interrupt()
-        .map_err(|e| {
-            error!("Unable to clear pi ping interrupt pin: {e}");
-            process::exit(1);
-        })
-        .unwrap();
-
-    let attempts = 10;
-    attempt = 0;
-    loop {
-        let res = pin.set_interrupt(Trigger::RisingEdge, None);
-        match res {
-            Ok(()) => break,
-            Err(e) => {
-                if attempt == attempts - 1 {
-                    error!("Failed to set Pin interrupts: {e}");
-                    process::exit(1);
-                }
-                let _ = free_gpio7();
-                info!("Pin interrupts failed, trying again {e} in 100ms");
-                sleep(Duration::from_millis(100));
-                attempt += 1;
-            }
-        }
     }
     // 65K buffer that we won't fully use at the moment.
     let mut raw_read_buffer = [0u8; 65535];
@@ -318,59 +240,8 @@ pub fn enter_camera_transfer_loop(
             }
         }
 
-        let poll_result = pin.poll_interrupt(false, Some(Duration::from_millis(2000)));
-        if let Ok(_pin_level) = poll_result
-            && _pin_level.is_some()
-        {
-            {
-                drop(pin);
-                let output_pin = match gpio.get(7) {
-                    Ok(pin) => pin.into_output_low(),
-                    Err(e) => {
-                        error!(
-                            "Failed to get pi ping interrupt pin ({e}), \
-        is 'dtoverlay=spi0-1cs,cs0_pin=8' set in your config.txt?"
-                        );
-                        process::exit(1);
-                    }
-                };
-                drop(output_pin);
-                pin = match gpio.get(7) {
-                    Ok(pin) => pin.into_input(),
-                    Err(e) => {
-                        error!(
-                            "Failed to get pi ping interrupt pin ({e}), \
-        is 'dtoverlay=spi0-1cs,cs0_pin=8' set in your config.txt?"
-                        );
-                        process::exit(1);
-                    }
-                };
-
-                pin.clear_interrupt()
-                    .map_err(|e| {
-                        error!("Unable to clear pi ping interrupt pin: {e}");
-                        process::exit(1);
-                    })
-                    .unwrap();
-
-                // this seems to happen when save_audio fails...
-                let attempts = 100;
-                for i in 0..attempts {
-                    let res = pin.set_interrupt(Trigger::RisingEdge, None);
-                    match res {
-                        Ok(()) => break,
-                        Err(e) => {
-                            if i == attempts - 1 {
-                                error!("Unable to set pi ping interrupt: {e}");
-                                process::exit(1);
-                            }
-                            info!("Pin interrupts failed, trying again {e}");
-                            sleep(Duration::from_millis(100));
-                        }
-                    }
-                }
-            }
-            spi.read(&mut raw_read_buffer[..2066]).unwrap();
+        if port.wait_for_transfer(Duration::from_millis(2000)) {
+            port.read(&mut raw_read_buffer[..2066]).unwrap();
             {
                 let header_slice = &raw_read_buffer[..header_length];
                 let transfer_type = header_slice[0];
@@ -411,7 +282,7 @@ pub fn enter_camera_transfer_loop(
 
                     LittleEndian::write_u16(&mut return_payload_buf[4..6], 0);
                     LittleEndian::write_u16(&mut return_payload_buf[6..8], 0);
-                    spi.write(&return_payload_buf).unwrap();
+                    port.write(&return_payload_buf).unwrap();
                     if process_interrupted(&sig_term, &mut dbus_conn) {
                         break 'transfer;
                     }
@@ -421,7 +292,7 @@ pub fn enter_camera_transfer_loop(
                     // warn!("zero-sized payload");
                     LittleEndian::write_u16(&mut return_payload_buf[4..6], 0);
                     LittleEndian::write_u16(&mut return_payload_buf[6..8], 0);
-                    spi.write(&return_payload_buf).unwrap();
+                    port.write(&return_payload_buf).unwrap();
                     if process_interrupted(&sig_term, &mut dbus_conn) {
                         break 'transfer;
                     }
@@ -430,7 +301,7 @@ pub fn enter_camera_transfer_loop(
                 if !(CAMERA_CONNECT_INFO..=CAMERA_RECORDING_TRANSFER).contains(&transfer_type) {
                     LittleEndian::write_u16(&mut return_payload_buf[4..6], 0);
                     LittleEndian::write_u16(&mut return_payload_buf[6..8], 0);
-                    spi.write(&return_payload_buf).unwrap();
+                    port.write(&return_payload_buf).unwrap();
 
                     // NOTE: We limit the frequency of this since it can
                     //  spin in this state pretty aggressively.
@@ -525,7 +396,7 @@ pub fn enter_camera_transfer_loop(
                         return_payload_buf[9] = !flag;
                     }
                     // Always write the return buffer
-                    spi.write(&return_payload_buf).unwrap();
+                    port.write(&return_payload_buf).unwrap();
                     if crc == crc_from_remote {
                         if is_file_transfer_progress_message {
                             recording_state.update_offload_progress(transfer_block);
@@ -556,6 +427,22 @@ pub fn enter_camera_transfer_loop(
                                     medium_power_offloads.no_recordings_left();
                                 }
 
+                                // On a real RP2040, a wrong firmware version is fixed
+                                // below by reprogramming it over SWD. An emulated RP2040
+                                // has no SWD and can't be reprogrammed: a mismatch means
+                                // the emulator was built with the wrong firmware, so fail
+                                // with an error saying so.
+                                if firmware_version != EXPECTED_RP2040_FIRMWARE_VERSION
+                                    && port.is_emulated()
+                                {
+                                    exit_cleanly(&mut dbus_conn);
+                                    error!(
+                                        "Emulated RP2040 has firmware version \
+                                        {firmware_version}, expected \
+                                        {EXPECTED_RP2040_FIRMWARE_VERSION}"
+                                    );
+                                    process::exit(1);
+                                }
                                 if firmware_version != EXPECTED_RP2040_FIRMWARE_VERSION {
                                     exit_cleanly(&mut dbus_conn);
                                     info!(
@@ -576,7 +463,7 @@ pub fn enter_camera_transfer_loop(
                                 if offload_erase_requested() {
                                     if num_files_to_offload == 0 {
                                         exit_cleanly(&mut dbus_conn);
-                                        erase_rp2040_flash_and_exit();
+                                        erase_rp2040_flash_and_exit(port.is_emulated());
                                     } else if last_handshake_forced_offload {
                                         if offload_erase_tracker.forced_offload_handshake(
                                             num_files_to_offload,
@@ -590,7 +477,7 @@ pub fn enter_camera_transfer_loop(
                                                 flash without offloading them"
                                             );
                                             exit_cleanly(&mut dbus_conn);
-                                            erase_rp2040_flash_and_exit();
+                                            erase_rp2040_flash_and_exit(port.is_emulated());
                                         }
                                         info!(
                                             "Offloading {num_files_to_offload} file(s) \
@@ -994,7 +881,7 @@ pub fn enter_camera_transfer_loop(
                         // force transfer to fail rp2040 waits 65 ms so 70 gives us some leeway
                         info!("Forcing transfer to fail as header integrity failed");
                         sleep(Duration::from_millis(70));
-                        spi.read(&mut raw_read_buffer[2066..aligned_offset])
+                        port.read(&mut raw_read_buffer[2066..aligned_offset])
                             .map_err(|e| {
                                 error!("SPI read error: {e:?}");
 
@@ -1005,7 +892,7 @@ pub fn enter_camera_transfer_loop(
                             .unwrap();
                         continue;
                     }
-                    spi.read(&mut raw_read_buffer[2066..aligned_offset])
+                    port.read(&mut raw_read_buffer[2066..aligned_offset])
                         .map_err(|e| {
                             error!("SPI read error: {e:?}");
 
@@ -1071,7 +958,7 @@ pub fn enter_camera_transfer_loop(
                     // header length is already in num_bytes....?
                     let aligned_offset: usize = (num_bytes + 3) & !3;
 
-                    spi.read(&mut raw_read_buffer[2066..aligned_offset])
+                    port.read(&mut raw_read_buffer[2066..aligned_offset])
                         .map_err(|e| {
                             error!("SPI read error: {e:?}");
 

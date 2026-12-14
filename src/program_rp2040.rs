@@ -10,11 +10,15 @@ const RP2040_LOG_SERVICE: &str = "tc2-rp2040-logs.service";
 /// then erase its flash.
 const OFFLOAD_ERASE_FILE: &str = "/etc/cacophony/offload_erase";
 
-/// Stops the RP2040 log capture for as long as this is alive, so that the
-/// programmer has the SWD pins to itself.
-struct SuspendedRp2040Logging {
-    was_active: bool,
-}
+/// A guard that pauses the RP2040 log capture service so the programmer has the SWD pins to itself.
+///
+/// [`suspend`](Self::suspend) stops the service and returns the guard. Keep it in scope for as long
+/// as the RP2040 is being programmed; when it is dropped, the service is started again.
+///
+/// The service is always started on drop, even if it wasn't running when the guard was created. An
+/// earlier run may have stopped it and been killed before restarting it (tc2-agent restarts on the
+/// first boot, for one), and without this it would stay stopped until the next boot.
+struct SuspendedRp2040Logging;
 
 impl SuspendedRp2040Logging {
     fn suspend() -> Self {
@@ -29,17 +33,14 @@ impl SuspendedRp2040Logging {
                 error!("Failed to stop {RP2040_LOG_SERVICE}: {e}");
             }
         }
-        Self { was_active }
+        Self
     }
 }
 
 impl Drop for SuspendedRp2040Logging {
     fn drop(&mut self) {
-        if self.was_active {
-            let _ = Command::new("systemctl")
-                .args(["start", "--no-block", RP2040_LOG_SERVICE])
-                .status();
-        }
+        let _ =
+            Command::new("systemctl").args(["start", "--no-block", RP2040_LOG_SERVICE]).status();
     }
 }
 
@@ -56,10 +57,7 @@ pub fn program_rp2040() -> io::Result<()> {
     }
     // tc2-rp2040-logs.service holds the SWD pins via openocd, and the programmer
     // needs them exclusively - two processes bit-banging SWD at once corrupts
-    // the programming run. Stop it for the duration and start it again after.
-    // This is done here rather than with a systemd Conflicts= because the unit
-    // restarts on a timer, so its start job races the programming job and
-    // systemd ends up cancelling one of them.
+    // the programming run. Stop logging for the duration and start it again after.
     let _logging = SuspendedRp2040Logging::suspend();
 
     let status = Command::new("tc2-hat-rp2040")
@@ -131,7 +129,18 @@ pub fn offload_erase_requested() -> bool {
 /// Erases the rp2040 2Gb SPI flash, removes the offload_erase file and exits.
 /// `tc2-hat-rp2040 --erase-flash` creates /etc/cacophony/program_rp2040, so the normal
 /// firmware is programmed back on when tc2-agent restarts.
-pub fn erase_rp2040_flash_and_exit() -> ! {
+pub fn erase_rp2040_flash_and_exit(emulated_rp2040: bool) -> ! {
+    if emulated_rp2040 {
+        // An emulated RP2040 has no SWD pins, so its flash can't be erased this way.
+        // Its recordings have still all been offloaded by this point, so treat the
+        // erase as done: clear the request and exit, as after a real erase.
+        info!("Not erasing emulated RP2040 flash");
+        if let Err(e) = fs::remove_file(OFFLOAD_ERASE_FILE) {
+            error!("Failed to remove '{OFFLOAD_ERASE_FILE}': {e}");
+            process::exit(1);
+        }
+        process::exit(0);
+    }
     info!("All files offloaded, erasing rp2040 2Gb SPI flash");
     let result = {
         // Same as programming, the erase needs the SWD pins to itself.
@@ -158,12 +167,21 @@ pub fn erase_rp2040_flash_and_exit() -> ! {
     }
 }
 
-pub fn check_if_rp2040_needs_programming() {
+pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
     // Check if the file indicating that the RP2040 needs to be programmed.
     // This is used to save time when setting up cameras
     // so it will program the RP2040 instead of trying to connect first.
     let program_rp2040_file = Path::new("/etc/cacophony/program_rp2040");
-    if program_rp2040_file.exists() {
+    if program_rp2040_file.exists() && emulated_rp2040 {
+        // An emulated RP2040 can't be programmed, and doesn't need to be: the
+        // emulator always runs the firmware version this tc2-agent expects. Remove
+        // the request so it isn't acted on again.
+        info!("Not programming emulated RP2040");
+        if let Err(e) = fs::remove_file(program_rp2040_file) {
+            error!("Failed to remove 'program_rp2040' file: {e}");
+            process::exit(1);
+        }
+    } else if program_rp2040_file.exists() {
         println!("Program RP2040 because /etc/cacophony/program_rp2040 exists");
         match program_rp2040() {
             Ok(()) => match fs::remove_file(program_rp2040_file) {
