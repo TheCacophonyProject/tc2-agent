@@ -1,5 +1,6 @@
 [Unit]
 Description=Cacophony Project TC2 Agent
+ConditionPathExists=/etc/salt/minion_id
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target 
