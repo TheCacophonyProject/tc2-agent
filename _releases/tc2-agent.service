@@ -2,9 +2,9 @@
 Description=Cacophony Project TC2 Agent
 ConditionPathExists=/etc/salt/minion_id
 DefaultDependencies=no
-Wants=network-pre.target
+Wants=network-pre.target tc2-hat-i2c.service
 Before=network-pre.target 
-After=local-fs.target systemd-modules-load.service dbus.socket
+After=local-fs.target systemd-modules-load.service dbus.socket tc2-hat-i2c.service
 Requires=dbus.socket
 
 [Service]
