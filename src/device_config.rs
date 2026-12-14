@@ -27,33 +27,19 @@ use toml::value::Offset;
 
 /// The path of `tc2-tzlookup`, the helper program that finds the timezone at a location. It can
 /// be overridden with the `TC2_TZLOOKUP` environment variable.
-///
-/// The helper (the `tc2-tzlookup` binary in this crate) is shipped in the same package as
-/// tc2-agent.
 const TZLOOKUP: &str = "/usr/bin/tc2-tzlookup";
 
 /// Where the result of the last timezone lookup is saved, so the lookup can be skipped when the
 /// location hasn't changed. It's only a cache, so it's safe to delete.
-///
-/// The file has two lines: the cache key (the helper's version and the location; see
-/// [`timezone_name`]), then the timezone name.
 const TIMEZONE_CACHE: &str = "/var/cache/tc2-agent/timezone";
 
 /// The name of the timezone at a location (e.g. `Pacific/Auckland`).
 ///
-/// Finding it means loading the world's timezone boundaries, which takes about 100MB of memory
-/// and several seconds of CPU on the camera. tc2-agent used to keep the boundaries loaded for its
-/// whole life. That memory then sat idle outside the recording window and got swapped out to the
-/// SD card, which on a slow card can stall the whole system.
+/// The lookup needs ~100MB of timezone data, so it runs in a short-lived `tc2-tzlookup` process
+/// rather than in the agent, and the result is cached in [`TIMEZONE_CACHE`].
 ///
-/// So the lookup is now done by a separate process, `tc2-tzlookup`, which exits as soon as it has
-/// the answer, giving all that memory back. And because the answer only changes if the camera is
-/// moved, it's also cached (see [`TIMEZONE_CACHE`]). The cache key includes the helper's version,
-/// so an update to its timezone data causes a fresh lookup.
-///
-/// If the helper fails, any cached answer is used, even one for another location or helper
-/// version, as it's still more likely to be right than no timezone at all. Failing that, the
-/// system's current timezone is used, so that a missing helper never stops the agent starting.
+/// If the helper fails, any cached answer is used (even a stale one), and failing that, the
+/// system's current timezone, so a missing helper never stops the agent starting.
 pub fn timezone_name(lng: f64, lat: f64) -> Result<String, String> {
     let helper = std::env::var("TC2_TZLOOKUP").unwrap_or_else(|_| TZLOOKUP.to_string());
     let cached = fs::read_to_string(TIMEZONE_CACHE).ok().and_then(|cached| {
@@ -67,11 +53,7 @@ pub fn timezone_name(lng: f64, lat: f64) -> Result<String, String> {
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
-    // The location in the key is rounded to 4 decimal places (about 10m). Without rounding, the
-    // same location can arrive as -43.5333 (from the config) or -43.533298 (from the portal, as an
-    // f32). As different keys, they'd keep replacing each other in this one-entry cache, costing a
-    // lookup each time. Rounding to 10m can't change the answer, unless the camera is within 10m
-    // of a timezone border.
+    // The location in the key is rounded to 4 decimal places (about 10m).
     let key = format!("{} {lng:.4} {lat:.4}", version.as_deref().unwrap_or("unknown"));
     if let Some((cached_key, name)) = &cached
         && version.is_some()

@@ -10,13 +10,14 @@ const RP2040_LOG_SERVICE: &str = "tc2-rp2040-logs.service";
 /// then erase its flash.
 const OFFLOAD_ERASE_FILE: &str = "/etc/cacophony/offload_erase";
 
-/// Stops the RP2040 log capture for as long as this is alive, so that the
-/// programmer has the SWD pins to itself.
+/// A guard that pauses the RP2040 log capture service so the programmer has the SWD pins to itself.
 ///
-/// The capture is always started again afterwards, not only if it was running when this
-/// was made: a run that stopped it can be killed before it starts it again (tc2-agent is
-/// restarted on the first boot, for one), and the next run then finds it stopped, and
-/// would leave it that way until the next boot.
+/// [`suspend`](Self::suspend) stops the service and returns the guard. Keep it in scope for as long
+/// as the RP2040 is being programmed; when it is dropped, the service is started again.
+///
+/// The service is always started on drop, even if it wasn't running when the guard was created. An
+/// earlier run may have stopped it and been killed before restarting it (tc2-agent restarts on the
+/// first boot, for one), and without this it would stay stopped until the next boot.
 struct SuspendedRp2040Logging;
 
 impl SuspendedRp2040Logging {
@@ -56,10 +57,7 @@ pub fn program_rp2040() -> io::Result<()> {
     }
     // tc2-rp2040-logs.service holds the SWD pins via openocd, and the programmer
     // needs them exclusively - two processes bit-banging SWD at once corrupts
-    // the programming run. Stop it for the duration and start it again after.
-    // This is done here rather than with a systemd Conflicts= because the unit
-    // restarts on a timer, so its start job races the programming job and
-    // systemd ends up cancelling one of them.
+    // the programming run. Stop logging for the duration and start it again after.
     let _logging = SuspendedRp2040Logging::suspend();
 
     let status = Command::new("tc2-hat-rp2040")

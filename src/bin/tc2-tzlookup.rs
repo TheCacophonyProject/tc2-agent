@@ -4,8 +4,7 @@
 //!     tc2-tzlookup --version
 //!
 //! Finding the timezone means loading the world's timezone boundaries, which takes about 100MB
-//! of memory and several seconds of CPU on the camera. tc2-agent runs this as a separate process
-//! so that the memory is given back as soon as the answer is known.
+//! of memory and several seconds of CPU on the camera.
 //!
 //! `--version` prints an identifier of the timezone data. tc2-agent includes it in the key of its
 //! cached lookups, so changing the data causes fresh lookups.

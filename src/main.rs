@@ -121,10 +121,10 @@ fn main() {
     // Set when running against an emulated RP2040 (the TC2 emulator): the path of the
     // socket or device to reach it at. None on a real TC2, which uses SPI and GPIO.
     let emulated_rp2040_path = startup_mode_config.emulated_rp2040_path;
-    let emulated_rp2040 = emulated_rp2040_path.is_some();
+    let is_emulated_rp2040 = emulated_rp2040_path.is_some();
 
     check_for_sufficient_free_disk_space();
-    check_if_rp2040_needs_programming(emulated_rp2040);
+    check_if_rp2040_needs_programming(is_emulated_rp2040);
 
     let device_config = DeviceConfig::load_from_fs();
     if device_config.is_err() {
