@@ -34,6 +34,8 @@ localzone = { version = "0.3.1", features = ["auto_validation"] }
 # For the tc2-rp2040-logs binary, which decodes the rp2040's defmt log frames.
 defmt-decoder = "1.1.0"
 object = "0.36"
+# For the tc2-tzlookup binary, which finds the timezone at a location.
+tzf-rs = { version = "=1.3.3", features = ["bundled"], default-features = false }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0.1.43"
@@ -45,6 +47,7 @@ depends = ""
 assets = [
     ["target/release/tc2-agent", "/usr/bin/", "755"], # Binary asset
     ["target/release/tc2-rp2040-logs", "/usr/bin/", "755"],
+    ["target/release/tc2-tzlookup", "/usr/bin/", "755"],
     ["_releases/tc2-rp2040-logs.service", "/etc/systemd/system/tc2-rp2040-logs.service", "664"],
     ["_releases/tc2-agent.service", "/etc/systemd/system/tc2-agent.service", "664"],
     ["_releases/org.cacophony.TC2Agent.conf", "/etc/dbus-1/system.d/org.cacophony.TC2Agent.conf", "664"],

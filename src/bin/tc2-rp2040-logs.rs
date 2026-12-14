@@ -57,7 +57,13 @@ impl Drop for OpenOcd {
 
 /// How many of the most recent raw bytes to keep, so they can be logged if the
 /// decoder dies.
-const RECENT_BYTES: usize = 256;
+///
+/// This must hold more than one read (see `READ_SIZE`): the parent only finds out the decoder
+/// died when sending the read *after* the one that killed it fails, so the bytes of interest are
+/// in the previous read.
+const RECENT_BYTES: usize = 2 * READ_SIZE;
+/// How many bytes to read from openocd at a time.
+const READ_SIZE: usize = 1024;
 /// If the decoder crashes this many times within `CRASH_WINDOW`, the problem is
 /// probably the stream (or the elf), not bad luck. Instead of starting yet
 /// another decoder, end this capture; `main` starts a new one (openocd
@@ -69,6 +75,8 @@ const CRASH_WINDOW: Duration = Duration::from_secs(60);
 /// wouldn't help, so the parent ends the capture, and `main` starts a new one
 /// (openocd included) after `RETRY_DELAY`.
 const EXIT_UNDECODABLE: i32 = 2;
+/// The decoder child's exit code for "couldn't load the elf". The child has logged why.
+const EXIT_BAD_ELF: i32 = 3;
 
 fn main() {
     let elf_path = env::var("RP2040_FIRMWARE_ELF").unwrap_or_else(|_| DEFAULT_ELF.to_string());
@@ -124,7 +132,7 @@ fn stream_logs(elf_path: &str, swd_config: &str, port: u16) -> Result<(), String
     let mut decoder = Decoder::spawn()?;
     let mut recent: VecDeque<u8> = VecDeque::with_capacity(RECENT_BYTES);
     let mut crashes: VecDeque<Instant> = VecDeque::new();
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; READ_SIZE];
     loop {
         if rtt_broken.load(Ordering::Relaxed) {
             return Err("openocd lost the rtt link (the rp2040 probably reset)".to_string());
@@ -151,6 +159,9 @@ fn stream_logs(elf_path: &str, swd_config: &str, port: u16) -> Result<(), String
         // Sending failed, so the decoder child has exited. Log how it exited and
         // the bytes it was given just before.
         let status = decoder.reap();
+        if status.code() == Some(EXIT_BAD_ELF) {
+            return Err(format!("the log decoder could not load {elf_path} (see above)"));
+        }
         if status.code() == Some(EXIT_UNDECODABLE) {
             return Err(format!(
                 "malformed defmt frame; is {elf_path} the firmware that is flashed?"
@@ -224,7 +235,7 @@ impl Drop for Decoder {
 
 /// The decoder child's main loop (`--decode`): reads raw RTT bytes from stdin
 /// and writes decoded log lines to stdout. Returns the process's exit code: 0
-/// when the parent goes away, or [`EXIT_UNDECODABLE`]. A corrupt stream may
+/// when the parent goes away, [`EXIT_UNDECODABLE`] or [`EXIT_BAD_ELF`]. A corrupt stream may
 /// also abort the process outright; see the module docs.
 fn decode_stdin(elf_path: &str) -> i32 {
     let table = match fs::read(elf_path)
@@ -237,7 +248,7 @@ fn decode_stdin(elf_path: &str) -> i32 {
         Ok(table) => table,
         Err(e) => {
             eprintln!("<3>{e}");
-            return EXIT_UNDECODABLE;
+            return EXIT_BAD_ELF;
         }
     };
     let mut decoder = table.new_stream_decoder();

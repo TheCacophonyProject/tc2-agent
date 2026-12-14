@@ -28,8 +28,8 @@ use toml::value::Offset;
 /// The path of `tc2-tzlookup`, the helper program that finds the timezone at a location. It can
 /// be overridden with the `TC2_TZLOOKUP` environment variable.
 ///
-/// The helper is installed separately from tc2-agent because its timezone data makes up most of
-/// its size and rarely changes, so tc2-agent updates don't have to download it again.
+/// The helper (the `tc2-tzlookup` binary in this crate) is shipped in the same package as
+/// tc2-agent.
 const TZLOOKUP: &str = "/usr/bin/tc2-tzlookup";
 
 /// Where the result of the last timezone lookup is saved, so the lookup can be skipped when the
@@ -52,7 +52,8 @@ const TIMEZONE_CACHE: &str = "/var/cache/tc2-agent/timezone";
 /// so an update to its timezone data causes a fresh lookup.
 ///
 /// If the helper fails, any cached answer is used, even one for another location or helper
-/// version, as it's still more likely to be right than no timezone at all.
+/// version, as it's still more likely to be right than no timezone at all. Failing that, the
+/// system's current timezone is used, so that a missing helper never stops the agent starting.
 pub fn timezone_name(lng: f64, lat: f64) -> Result<String, String> {
     let helper = std::env::var("TC2_TZLOOKUP").unwrap_or_else(|_| TZLOOKUP.to_string());
     let cached = fs::read_to_string(TIMEZONE_CACHE).ok().and_then(|cached| {
@@ -113,7 +114,13 @@ pub fn timezone_name(lng: f64, lat: f64) -> Result<String, String> {
                 warn!("{e}; using the cached timezone '{name}', which may be for another location");
                 Ok(name)
             }
-            None => Err(e),
+            None => match localzone::get_local_zone() {
+                Some(name) => {
+                    warn!("{e}; using the system's current timezone '{name}'");
+                    Ok(name)
+                }
+                None => Err(format!("{e}; and the system's current timezone is unknown")),
+            },
         },
     }
 }

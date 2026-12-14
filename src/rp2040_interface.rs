@@ -33,6 +33,7 @@ use rppal::spi::{BitOrder, Bus, Mode, Polarity, SlaveSelect, Spi};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -47,6 +48,8 @@ const WRITE: u8 = 5;
 const RESTART: u8 = 6;
 
 /// How long the emulated RP2040 has to answer a `READ` with `DATA`.
+/// The longest payload a valid message can have: a little more than the 65535 byte transfer buffer.
+const MAX_MESSAGE_LEN: usize = 128 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Opens the link to the RP2040. `emulated` is the `--emulated-rp2040-path` path: if it's
@@ -315,6 +318,10 @@ pub struct SocketLink {
     /// passed on too, and is the last message.
     messages: Arc<Mutex<Receiver<LinkMessage>>>,
     writer: Arc<Mutex<File>>,
+    /// Set when a `PING` arrives while reading a reply. On hardware, an edge on the interrupt
+    /// line during a transfer stays pending until the next poll, so this makes the next
+    /// [`SocketLink::wait_for_ping`] see it too, instead of waiting for another one.
+    pending_ping: Arc<AtomicBool>,
 }
 
 impl SocketLink {
@@ -334,7 +341,11 @@ impl SocketLink {
                 }
             }
         })?;
-        Ok(SocketLink { messages: Arc::new(Mutex::new(rx)), writer: Arc::new(Mutex::new(file)) })
+        Ok(SocketLink {
+            messages: Arc::new(Mutex::new(rx)),
+            writer: Arc::new(Mutex::new(file)),
+            pending_ping: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     fn send(&self, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -364,6 +375,10 @@ impl SocketLink {
     /// restart without the other, which can leave stale messages from an earlier
     /// transfer in the queue.
     fn wait_for_ping(&self, timeout: Duration) -> io::Result<bool> {
+        if self.pending_ping.swap(false, Ordering::SeqCst) {
+            self.send(ACK, &[])?;
+            return Ok(true);
+        }
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -397,6 +412,10 @@ impl SocketLink {
                         data.len()
                     )));
                 }
+                Some((PING, _)) => {
+                    debug!("Got a ping while reading, keeping it for the next wait");
+                    self.pending_ping.store(true, Ordering::SeqCst);
+                }
                 Some((kind, _)) => debug!("Skipping message kind {kind} while reading"),
                 None => {
                     return Err(io::Error::other(format!(
@@ -413,6 +432,10 @@ fn read_message(reader: &mut File) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header)?;
     let len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+    if len > MAX_MESSAGE_LEN {
+        // A bad length means the stream is out of step. Allocating it could abort the process.
+        return Err(io::Error::other(format!("message length {len} is too large")));
+    }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload)?;
     Ok((header[0], payload))
