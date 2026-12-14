@@ -264,7 +264,9 @@ fn get_ping_pin(gpio: &Gpio, setup: PingPinSetup) -> InputPin {
 /// reprogramming it.
 pub enum Rp2040Control {
     /// The real RP2040, restarted through its run pin (GPIO23).
-    Hardware { run_pin: OutputPin },
+    Hardware {
+        run_pin: OutputPin,
+    },
     Emulated(SocketLink),
 }
 

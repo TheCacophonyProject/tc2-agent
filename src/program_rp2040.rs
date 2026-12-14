@@ -38,9 +38,8 @@ impl SuspendedRp2040Logging {
 
 impl Drop for SuspendedRp2040Logging {
     fn drop(&mut self) {
-        let _ = Command::new("systemctl")
-            .args(["start", "--no-block", RP2040_LOG_SERVICE])
-            .status();
+        let _ =
+            Command::new("systemctl").args(["start", "--no-block", RP2040_LOG_SERVICE]).status();
     }
 }
 
