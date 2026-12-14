@@ -302,6 +302,9 @@ impl Rp2040Control {
     }
 }
 
+/// A message from the RP2040 (type byte and payload), or the read error that ended the stream.
+type LinkMessage = io::Result<(u8, Vec<u8>)>;
+
 /// The connection to an emulated RP2040. It's cloned so that the [`TransferPort`]
 /// and the [`Rp2040Control`] can each hold one, and all clones share the same
 /// connection. Both send messages on it, but only the transfer loop (through the
@@ -310,7 +313,7 @@ impl Rp2040Control {
 pub struct SocketLink {
     /// Messages from the RP2040, passed on by the reader thread. A read error is
     /// passed on too, and is the last message.
-    messages: Arc<Mutex<Receiver<io::Result<(u8, Vec<u8>)>>>>,
+    messages: Arc<Mutex<Receiver<LinkMessage>>>,
     writer: Arc<Mutex<File>>,
 }
 

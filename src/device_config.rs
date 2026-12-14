@@ -72,11 +72,12 @@ pub fn timezone_name(lng: f64, lat: f64) -> Result<String, String> {
     // lookup each time. Rounding to 10m can't change the answer, unless the camera is within 10m
     // of a timezone border.
     let key = format!("{} {lng:.4} {lat:.4}", version.as_deref().unwrap_or("unknown"));
-    if let Some((cached_key, name)) = &cached {
-        if version.is_some() && *cached_key == key {
-            info!("Using the cached timezone '{name}' for the location");
-            return Ok(name.clone());
-        }
+    if let Some((cached_key, name)) = &cached
+        && version.is_some()
+        && *cached_key == key
+    {
+        info!("Using the cached timezone '{name}' for the location");
+        return Ok(name.clone());
     }
     let started = std::time::Instant::now();
     let looked_up = Command::new(&helper)
