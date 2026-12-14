@@ -1,13 +1,12 @@
 use crate::camera_transfer_state::CameraHandshakeInfo;
 use crate::medium_power_offloads;
-use crate::program_rp2040::program_rp2040;
 use crate::recording_state::{RecordingMode, RecordingState};
+use crate::rp2040_interface::Rp2040Control;
 use crate::socket_stream::{ClientMsg, SocketStream, get_socket_address};
 use crate::telemetry::{Telemetry, read_telemetry};
 use crate::{FRAME_LENGTH, cptv_frame_dispatch};
 use byteorder::{ByteOrder, LittleEndian};
 use log::{debug, error, info, warn};
-use rppal::gpio::OutputPin;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,25 +174,14 @@ fn poll_medium_power_client(
 
 fn restart_rp2040_if_requested(
     restart_rp2040_channel_rx: &Receiver<bool>,
-    run_pin: &mut OutputPin,
+    rp2040_control: &mut Rp2040Control,
 ) {
     // FIXME: Check if the rp2040 recording flag is set before restarting.
 
     // Check if we need to reset rp2040 because of a config change
     if restart_rp2040_channel_rx.try_recv().is_ok() {
-        restart_rp2040(run_pin);
+        rp2040_control.restart();
     }
-}
-
-fn restart_rp2040(run_pin: &mut OutputPin) {
-    info!("Restarting rp2040");
-    if !run_pin.is_set_high() {
-        run_pin.set_high();
-        sleep(Duration::from_millis(1000));
-    }
-    run_pin.set_low();
-    sleep(Duration::from_millis(1000));
-    run_pin.set_high();
 }
 
 /// Handles one frame message from the rp2040 while in medium power mode.
@@ -217,7 +205,7 @@ fn handle_medium_power_message(
     sent_end: &mut bool,
     received_end: &mut bool,
     ms_elapsed: &mut u64,
-    run_pin: &mut OutputPin,
+    rp2040_control: &mut Rp2040Control,
     message_handled: &mut bool,
     streamed_recording: &mut Option<StreamedRecording>,
     awaiting_done: &mut VecDeque<u64>,
@@ -286,7 +274,7 @@ fn handle_medium_power_message(
                     "New file packet {packet_num} is missing the GZIP header {:?} restart rp2040",
                     &frame_data[..frame_data.len().min(FIRST_PACKET_HEADER_LENGTH + 10)]
                 );
-                restart_rp2040(run_pin);
+                rp2040_control.restart();
                 *waiting_for_restart = Some(Instant::now());
                 // what do we do here???
                 // force rp2040 to offload last file??
@@ -358,7 +346,7 @@ fn handle_medium_power_message(
                     error!(
                         "Lost socket connection part way through medium power offload (Something must have gone wrong)"
                     );
-                    // restart_rp2040(run_pin);
+                    // rp2040_control.restart();
                     *frame_i = 0;
                 } else {
                     info!("Starting new file");
@@ -430,7 +418,7 @@ pub fn spawn_frame_socket_server_thread(
     restart_rp2040_channel_rx: Receiver<bool>,
     camera_handshake_channel_rx: Receiver<FrameSocketServerMessage>,
     serve_frames_via_wifi: bool,
-    mut run_pin: OutputPin,
+    mut rp2040_control: Rp2040Control,
     recording_state: &RecordingState,
     medium_power_mode_flag: Arc<AtomicBool>,
 ) {
@@ -462,7 +450,7 @@ pub fn spawn_frame_socket_server_thread(
             let mut sockets: [(String, bool, Option<SocketStream>); 2] =
                 [(address, serve_frames_via_wifi, None), (management_address, false, None)];
 
-            restart_rp2040_if_requested(&restart_rp2040_channel_rx, &mut run_pin);
+            restart_rp2040_if_requested(&restart_rp2040_channel_rx, &mut rp2040_control);
             let mut recv_timeout_ms = 10;
             info!("Connecting to frame sockets");
             let mut ms_elapsed = 0;
@@ -480,7 +468,7 @@ pub fn spawn_frame_socket_server_thread(
             let address = &get_socket_address(serve_frames_via_wifi);
             let mut medium_power_mode = medium_power_mode_flag.load(Ordering::Relaxed);
             loop {
-                restart_rp2040_if_requested(&restart_rp2040_channel_rx, &mut run_pin);
+                restart_rp2040_if_requested(&restart_rp2040_channel_rx, &mut rp2040_control);
                 let new_medium_power_mode = medium_power_mode_flag.load(Ordering::Relaxed);
                 if new_medium_power_mode != medium_power_mode {
                     info!("Switching medium power mode to {new_medium_power_mode}");
@@ -540,7 +528,7 @@ pub fn spawn_frame_socket_server_thread(
                         &mut sent_end,
                         &mut received_end,
                         &mut ms_elapsed,
-                        &mut run_pin,
+                        &mut rp2040_control,
                         &mut message_handled,
                         &mut streamed_recording,
                         &mut awaiting_done,
@@ -586,6 +574,7 @@ pub fn spawn_frame_socket_server_thread(
                         &mut prev_frame_num,
                         &recording_state,
                         &mut recv_timeout_ms,
+                        &mut rp2040_control,
                     );
                 }
             }
@@ -601,6 +590,7 @@ fn handle_payload_from_frame_acquire_thread(
     prev_frame_num: &mut Option<u32>,
     recording_state: &RecordingState,
     recv_timeout_ms: &mut u64,
+    rp2040_control: &mut Rp2040Control,
 ) {
     match result {
         Ok(FrameSocketServerMessage {
@@ -731,7 +721,7 @@ fn handle_payload_from_frame_acquire_thread(
                         };
                         if last_reprogram_over_1hr_ago {
                             let _ = fs::remove_file(reprogram_file);
-                            match program_rp2040() {
+                            match rp2040_control.program() {
                                 Ok(()) => {
                                     let now = SystemTime::now();
                                     let timestamp_seconds = now

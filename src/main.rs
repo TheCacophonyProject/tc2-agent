@@ -15,6 +15,7 @@ mod medium_power_offloads;
 mod mode_config;
 mod program_rp2040;
 mod recording_state;
+mod rp2040_interface;
 mod rp2040_reset;
 mod save_audio;
 mod save_cptv;
@@ -22,10 +23,7 @@ mod socket_stream;
 mod telemetry;
 mod utils;
 
-use rppal::gpio::Gpio;
-
 use localzone::get_local_zone;
-use std::fs;
 use std::process;
 use std::process::Command;
 use std::sync::Arc;
@@ -116,15 +114,17 @@ fn main() {
         "\n=========\nStarting thermal camera 2 agent {VERSION}, run with --help to see options.\n"
     );
 
-    check_for_sufficient_free_disk_space();
-    check_if_rp2040_needs_programming();
+    let startup_mode_config: ModeConfig = argh::from_env();
+    let serve_frames_via_wifi = startup_mode_config.use_wifi;
+    let spi_speed_mhz = startup_mode_config.spi_speed_mhz;
+    let offload_medium_power_duplicates = startup_mode_config.offload_medium_power_duplicates;
+    // Set when running against an emulated RP2040 (the TC2 emulator): the path of the
+    // socket or device to reach it at. None on a real TC2, which uses SPI and GPIO.
+    let emulated_rp2040_path = startup_mode_config.emulated_rp2040_path;
+    let emulated_rp2040 = emulated_rp2040_path.is_some();
 
-    let (serve_frames_via_wifi, spi_speed_mhz, offload_medium_power_duplicates) = {
-        let startup_mode_config: ModeConfig = argh::from_env();
-        let serve_frames_via_wifi = startup_mode_config.use_wifi;
-        let spi_speed = startup_mode_config.spi_speed_mhz;
-        (serve_frames_via_wifi, spi_speed, startup_mode_config.offload_medium_power_duplicates)
-    };
+    check_for_sufficient_free_disk_space();
+    check_if_rp2040_needs_programming(emulated_rp2040);
 
     let device_config = DeviceConfig::load_from_fs();
     if device_config.is_err() {
@@ -169,19 +169,8 @@ fn main() {
                 "Thread must have permissions to run with realtime priority, run as root user"
             );
 
-            // For some reason when running periph.io host.ini function,
-            // needed to use the I2C in the attiny-controller, it 'holds/exports' some of the
-            // GPIO pins, so we manually 'release/unexport' them with the following.
-            let gpio_number = "7";
-            let _ = fs::write("/sys/class/gpio/unexport", gpio_number);
-
-            let gpio = Gpio::new().unwrap();
-            let mut run_pin = gpio.get(23).unwrap().into_output_high();
-            if !run_pin.is_set_high() {
-                info!("Setting run pin high to enable rp2040");
-                run_pin.set_high();
-                sleep(Duration::from_millis(1000));
-            }
+            let (transfer_port, rp2040_control) =
+                rp2040_interface::open(emulated_rp2040_path.as_deref(), spi_speed_mhz);
 
             let (camera_handshake_channel_tx, camera_handshake_channel_rx) = channel();
             let (restart_rp2040_channel_tx, restart_rp2040_channel_rx) = channel();
@@ -198,7 +187,7 @@ fn main() {
                 restart_rp2040_channel_rx,
                 camera_handshake_channel_rx,
                 serve_frames_via_wifi,
-                run_pin,
+                rp2040_control,
                 &recording_state,
                 medium_power_mode.clone(),
             );
@@ -217,7 +206,7 @@ fn main() {
             enter_camera_transfer_loop(
                 initial_config,
                 dbus_conn,
-                spi_speed_mhz,
+                transfer_port,
                 device_config_change_channel_rx,
                 restart_rp2040_channel_tx,
                 sig_term_clone,

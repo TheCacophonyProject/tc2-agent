@@ -132,7 +132,18 @@ pub fn offload_erase_requested() -> bool {
 /// Erases the rp2040 2Gb SPI flash, removes the offload_erase file and exits.
 /// `tc2-hat-rp2040 --erase-flash` creates /etc/cacophony/program_rp2040, so the normal
 /// firmware is programmed back on when tc2-agent restarts.
-pub fn erase_rp2040_flash_and_exit() -> ! {
+pub fn erase_rp2040_flash_and_exit(emulated_rp2040: bool) -> ! {
+    if emulated_rp2040 {
+        // An emulated RP2040 has no SWD pins, so its flash can't be erased this way.
+        // Its recordings have still all been offloaded by this point, so treat the
+        // erase as done: clear the request and exit, as after a real erase.
+        info!("Not erasing emulated RP2040 flash");
+        if let Err(e) = fs::remove_file(OFFLOAD_ERASE_FILE) {
+            error!("Failed to remove '{OFFLOAD_ERASE_FILE}': {e}");
+            process::exit(1);
+        }
+        process::exit(0);
+    }
     info!("All files offloaded, erasing rp2040 2Gb SPI flash");
     let result = {
         // Same as programming, the erase needs the SWD pins to itself.
@@ -159,12 +170,21 @@ pub fn erase_rp2040_flash_and_exit() -> ! {
     }
 }
 
-pub fn check_if_rp2040_needs_programming() {
+pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
     // Check if the file indicating that the RP2040 needs to be programmed.
     // This is used to save time when setting up cameras
     // so it will program the RP2040 instead of trying to connect first.
     let program_rp2040_file = Path::new("/etc/cacophony/program_rp2040");
-    if program_rp2040_file.exists() {
+    if program_rp2040_file.exists() && emulated_rp2040 {
+        // An emulated RP2040 can't be programmed, and doesn't need to be: the
+        // emulator always runs the firmware version this tc2-agent expects. Remove
+        // the request so it isn't acted on again.
+        info!("Not programming emulated RP2040");
+        if let Err(e) = fs::remove_file(program_rp2040_file) {
+            error!("Failed to remove 'program_rp2040' file: {e}");
+            process::exit(1);
+        }
+    } else if program_rp2040_file.exists() {
         println!("Program RP2040 because /etc/cacophony/program_rp2040 exists");
         match program_rp2040() {
             Ok(()) => match fs::remove_file(program_rp2040_file) {
