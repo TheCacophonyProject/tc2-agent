@@ -38,7 +38,7 @@ use crate::camera_transfer_state::enter_camera_transfer_loop;
 use crate::dbus_attiny_i2c::exit_if_attiny_version_is_not_as_expected;
 use crate::dbus_managementd::setup_dbus_managementd_recording_service;
 use crate::device_config::watch_local_config_file_changes;
-use crate::device_config::{DeviceConfig, TZ_FINDER};
+use crate::device_config::{DeviceConfig, timezone_name};
 use crate::frame_socket_server::spawn_frame_socket_server_thread;
 use crate::mode_config::ModeConfig;
 use crate::program_rp2040::check_if_rp2040_needs_programming;
@@ -219,7 +219,9 @@ fn main() {
             Ok::<(), Error>(())
         })
         .unwrap();
-    if let Err(e) = set_system_timezone(TZ_FINDER.get_tz_name(lng as f64, lat as f64)) {
+    if let Err(e) =
+        timezone_name(lng as f64, lat as f64).and_then(|timezone| set_system_timezone(&timezone))
+    {
         error!("{e}");
         process::exit(1);
     }
