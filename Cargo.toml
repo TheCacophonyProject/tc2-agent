@@ -57,3 +57,6 @@ revision = ""
 
 [profile.release]
 lto = true
+# Smaller binary, which is downloaded over the cellular modem on each update.
+strip = true
+codegen-units = 1
