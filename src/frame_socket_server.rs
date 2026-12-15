@@ -692,7 +692,10 @@ fn handle_payload_from_frame_acquire_thread(
             if recording_state.recording_mode() == RecordingMode::Thermal {
                 const NUM_ATTEMPTS_BEFORE_RESTART_OR_REPROGRAM: usize = 20;
                 *ms_elapsed += *recv_timeout_ms;
-                if *ms_elapsed > 10_000 {
+                // An emulated RP2040 either connects within a few seconds or never will, so
+                // its attempts are shorter, and a test of the restart or reprogram is quick.
+                let attempt_ms = if rp2040_control.is_emulated() { 2_000 } else { 10_000 };
+                if *ms_elapsed > attempt_ms {
                     *ms_elapsed = 0;
                     *reconnects += 1;
                     if *reconnects == NUM_ATTEMPTS_BEFORE_RESTART_OR_REPROGRAM {

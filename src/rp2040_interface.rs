@@ -274,6 +274,11 @@ pub enum Rp2040Control {
 }
 
 impl Rp2040Control {
+    /// Whether this is the link to an emulated RP2040.
+    pub fn is_emulated(&self) -> bool {
+        matches!(self, Rp2040Control::Emulated(_))
+    }
+
     /// Restarts the RP2040. On hardware, this holds the run pin low for a second.
     pub fn restart(&mut self) {
         info!("Restarting rp2040");
@@ -295,13 +300,12 @@ impl Rp2040Control {
         }
     }
 
-    /// Programs the RP2040 with the firmware this tc2-agent expects. Always fails for
-    /// an emulated RP2040, which has no SWD to program it over.
+    /// Programs the RP2040 with the firmware this tc2-agent expects, by running
+    /// `tc2-hat-rp2040`. An emulated RP2040 has no SWD, so there it's up to the emulator to
+    /// provide the programmer's `openocd` (or `tc2-hat-rp2040`), so that a hung RP2040 is
+    /// reprogrammed here as it is on a camera, rather than the agent failing.
     pub fn program(&mut self) -> io::Result<()> {
-        match self {
-            Rp2040Control::Hardware { .. } => program_rp2040(),
-            Rp2040Control::Emulated(_) => Err(io::Error::other("can't program an emulated RP2040")),
-        }
+        program_rp2040()
     }
 }
 
