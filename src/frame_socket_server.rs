@@ -593,7 +593,6 @@ pub fn spawn_frame_socket_server_thread(
     );
 }
 
-
 fn handle_payload_from_frame_acquire_thread(
     result: Result<FrameSocketServerMessage, RecvTimeoutError>,
     mut sockets: Vec<&mut (String, bool, Option<SocketStream>)>,
