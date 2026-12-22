@@ -514,8 +514,18 @@ pub fn spawn_frame_socket_server_thread(
                     }
                 }
 
+                let waited_from = Instant::now();
                 let message = camera_handshake_channel_rx
                     .recv_timeout(Duration::from_millis(recv_timeout_ms));
+                let waited_ms = u64::try_from(waited_from.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .min(recv_timeout_ms);
+                if matches!(message, Err(RecvTimeoutError::Disconnected)) {
+                    // The camera transfer thread has ended (this is shutting down, or it died
+                    // and the main thread will exit), so nothing more will ever arrive.
+                    info!("The camera transfer thread has ended, so has the frame socket server");
+                    break;
+                }
                 if medium_power_mode {
                     handle_medium_power_message(
                         &message,
@@ -574,6 +584,7 @@ pub fn spawn_frame_socket_server_thread(
                         &mut prev_frame_num,
                         &recording_state,
                         &mut recv_timeout_ms,
+                        waited_ms,
                         &mut rp2040_control,
                     );
                 }
@@ -581,6 +592,7 @@ pub fn spawn_frame_socket_server_thread(
         },
     );
 }
+
 
 fn handle_payload_from_frame_acquire_thread(
     result: Result<FrameSocketServerMessage, RecvTimeoutError>,
@@ -590,6 +602,7 @@ fn handle_payload_from_frame_acquire_thread(
     prev_frame_num: &mut Option<u32>,
     recording_state: &RecordingState,
     recv_timeout_ms: &mut u64,
+    waited_ms: u64,
     rp2040_control: &mut Rp2040Control,
 ) {
     match result {
@@ -691,7 +704,7 @@ fn handle_payload_from_frame_acquire_thread(
         _ => {
             if recording_state.recording_mode() == RecordingMode::Thermal {
                 const NUM_ATTEMPTS_BEFORE_RESTART_OR_REPROGRAM: usize = 20;
-                *ms_elapsed += *recv_timeout_ms;
+                *ms_elapsed += waited_ms;
                 // An emulated RP2040 either connects within a few seconds or never will, so
                 // its attempts are shorter, and a test of the restart or reprogram is quick.
                 let attempt_ms = if rp2040_control.is_emulated() { 2_000 } else { 10_000 };
