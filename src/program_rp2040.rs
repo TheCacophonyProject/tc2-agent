@@ -1,7 +1,9 @@
 use crate::EXPECTED_RP2040_FIRMWARE_HASH;
 use log::{error, info};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
+use std::thread::sleep;
+use std::time::Duration;
 use std::{fs, io, process};
 
 const RP2040_LOG_SERVICE: &str = "tc2-rp2040-logs.service";
@@ -44,6 +46,127 @@ impl Drop for SuspendedRp2040Logging {
     }
 }
 
+/// The transient systemd service the programmer runs in.
+const PROGRAMMER_UNIT: &str = "tc2-rp2040-programmer";
+
+/// How long a restarted tc2-agent waits for a programmer that an earlier one started.
+const PROGRAMMER_WAIT: Duration = Duration::from_secs(600);
+
+fn booted_with_systemd() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
+/// tc2-hat-rp2040 holds an exclusive lock on this for as long as it is programming the RP2040
+/// or erasing its flash. The kernel drops it when the process dies, however it dies.
+const PROGRAMMING_LOCK: &str = "/run/lock/tc2-rp2040-programming.lock";
+
+/// Whether something holds the programming lock, which covers a programmer that isn't running
+/// as `PROGRAMMER_UNIT`, such as one started by hand.
+fn programming_lock_held(path: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)
+    else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// Whether a unit's `ActiveState` means it is still running or finishing. "deactivating" counts:
+/// the programmer has exited (and released its lock) by then, but its ExecStopPost, which
+/// restarts the log capture and clears the programming request, is still running.
+/// `systemctl is-active` exits non-zero for it, so it can't be used.
+fn state_is_busy(state: &str) -> bool {
+    !matches!(state.trim(), "" | "inactive" | "failed")
+}
+
+fn programmer_is_running() -> bool {
+    // The service is checked as well as the lock, so that this still works with a
+    // tc2-hat-controller that doesn't take the lock yet, and covers the time after the
+    // programmer has exited until its service has finished.
+    programming_lock_held(Path::new(PROGRAMMING_LOCK))
+        || Command::new("systemctl")
+            .args(["show", "--property=ActiveState", "--value", PROGRAMMER_UNIT])
+            .output()
+            .is_ok_and(|out| state_is_busy(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Calls `pause` and checks `busy` again, up to `max_polls` times, while `busy` says yes.
+/// Returns whether it stopped being busy.
+fn wait_while(mut busy: impl FnMut() -> bool, mut pause: impl FnMut(), max_polls: u32) -> bool {
+    for _ in 0..max_polls {
+        if !busy() {
+            return true;
+        }
+        pause();
+    }
+    !busy()
+}
+
+/// Waits for a programmer started by an earlier tc2-agent to finish. The programmer isn't a
+/// child of tc2-agent (see [`run_programmer`]), so it keeps going if tc2-agent is restarted
+/// while it is writing, and anything that uses the RUN and BOOT pins, as tc2-agent does as
+/// soon as it starts, would corrupt it. Call this before using them.
+pub fn wait_for_programmer_to_finish() {
+    if !booted_with_systemd() || !programmer_is_running() {
+        return;
+    }
+    info!("Waiting for the RP2040 programmer an earlier tc2-agent started to finish");
+    let polls = u32::try_from(PROGRAMMER_WAIT.as_secs()).unwrap_or(u32::MAX);
+    if !wait_while(programmer_is_running, || sleep(Duration::from_secs(1)), polls) {
+        error!("The RP2040 programmer was still running after {PROGRAMMER_WAIT:?}");
+    }
+}
+
+/// The `systemd-run` arguments that run `tc2-hat-rp2040 <args>` as a service of its own, which
+/// stops the RP2040 log capture first (it holds the SWD pins, which the programmer needs
+/// exclusively) and starts it again afterwards, whether or not tc2-agent is still around to.
+fn programmer_command_line(args: &[&str]) -> Vec<String> {
+    let mut line = vec![
+        "--wait".to_string(),
+        "--collect".to_string(),
+        "--quiet".to_string(),
+        format!("--unit={PROGRAMMER_UNIT}"),
+        format!("--property=ExecStartPre=-/bin/systemctl stop {RP2040_LOG_SERVICE}"),
+        format!("--property=ExecStopPost=-/bin/systemctl start --no-block {RP2040_LOG_SERVICE}"),
+        "--".to_string(),
+        "tc2-hat-rp2040".to_string(),
+    ];
+    if args.contains(&"--elf") {
+        // Once the firmware has been written and verified the request for it is done, and it
+        // is the service that knows that: a tc2-agent restarted while it ran is not around to
+        // remove it, and the next one would program the RP2040 all over again.
+        line.insert(
+            6,
+            format!(
+                "--property=ExecStopPost=-/bin/sh -c 'test \"$SERVICE_RESULT\" = success && \
+                 rm -f {PROGRAM_RP2040_FILE}'"
+            ),
+        );
+    }
+    line.extend(args.iter().map(|arg| (*arg).to_string()));
+    line
+}
+
+/// Runs `tc2-hat-rp2040 <args>` and waits for it.
+///
+/// Under systemd it runs in its own transient service, not as a child of tc2-agent. Restarting
+/// or stopping tc2-agent (systemd kills everything in its cgroup) while the programmer is
+/// writing the RP2040's flash would otherwise stop it partway, which leaves the RP2040 without
+/// a working firmware, holding the I2C lock and unable to be recovered without another
+/// reprogram. A tc2-agent that starts while this is still running waits for it first
+/// ([`wait_for_programmer_to_finish`]).
+fn run_programmer(args: &[&str]) -> io::Result<ExitStatus> {
+    if booted_with_systemd() {
+        wait_for_programmer_to_finish();
+        Command::new("systemd-run").args(programmer_command_line(args)).status()
+    } else {
+        // tc2-rp2040-logs.service holds the SWD pins via openocd, and the programmer
+        // needs them exclusively - two processes bit-banging SWD at once corrupts
+        // the programming run. Stop logging for the duration and start it again after.
+        let _logging = SuspendedRp2040Logging::suspend();
+        Command::new("tc2-hat-rp2040").args(args).status()
+    }
+}
+
 pub fn program_rp2040() -> io::Result<()> {
     let bytes: Vec<u8> = fs::read("/etc/cacophony/rp2040-firmware.elf")
         .expect("firmware file should exist at /etc/cacophony/rp2040-firmware.elf");
@@ -55,15 +178,7 @@ pub fn program_rp2040() -> io::Result<()> {
         expected hash. Expected: '{expected_hash}', Calculated: '{hash}'",
         )));
     }
-    // tc2-rp2040-logs.service holds the SWD pins via openocd, and the programmer
-    // needs them exclusively - two processes bit-banging SWD at once corrupts
-    // the programming run. Stop logging for the duration and start it again after.
-    let _logging = SuspendedRp2040Logging::suspend();
-
-    let status = Command::new("tc2-hat-rp2040")
-        .arg("--elf")
-        .arg("/etc/cacophony/rp2040-firmware.elf")
-        .status()?;
+    let status = run_programmer(&["--elf", "/etc/cacophony/rp2040-firmware.elf"])?;
 
     if !status.success() {
         return Err(io::Error::other("Command execution failed"));
@@ -142,11 +257,8 @@ pub fn erase_rp2040_flash_and_exit(emulated_rp2040: bool) -> ! {
         process::exit(0);
     }
     info!("All files offloaded, erasing rp2040 2Gb SPI flash");
-    let result = {
-        // Same as programming, the erase needs the SWD pins to itself.
-        let _logging = SuspendedRp2040Logging::suspend();
-        Command::new("tc2-hat-rp2040").arg("--erase-flash").status()
-    };
+    // Same as programming, the erase needs the SWD pins to itself.
+    let result = run_programmer(&["--erase-flash"]);
     match result {
         Ok(status) if status.success() => {
             if let Err(e) = fs::remove_file(OFFLOAD_ERASE_FILE) {
@@ -167,6 +279,42 @@ pub fn erase_rp2040_flash_and_exit(emulated_rp2040: bool) -> ! {
     }
 }
 
+/// Created once per boot (it lives in /run) when we reprogram the RP2040 because it held the
+/// I2C lock. If reprogramming doesn't release the lock, this stops tc2-agent from reprogramming
+/// the RP2040 again on every restart.
+const STUCK_I2C_LOCK_REPROGRAM_MARKER: &str = "/run/tc2-agent-stuck-i2c-lock-reprogram";
+const PROGRAM_RP2040_FILE: &str = "/etc/cacophony/program_rp2040";
+
+/// The RP2040 shares the I2C bus to the ATtiny with the Pi, and pulls the lock (GPIO13) low
+/// while it is using the bus. If it holds the lock for as long as tc2-agent keeps retrying,
+/// its firmware isn't working, and reprogramming fixes that (it resets the RP2040 first). This
+/// requests that, once per boot, using the same file that makes the next start program it.
+pub fn request_reprogram_for_stuck_i2c_lock() {
+    request_reprogram_for_stuck_i2c_lock_at(
+        Path::new(STUCK_I2C_LOCK_REPROGRAM_MARKER),
+        Path::new(PROGRAM_RP2040_FILE),
+    );
+}
+
+fn request_reprogram_for_stuck_i2c_lock_at(marker: &Path, program_file: &Path) {
+    if marker.exists() {
+        error!(
+            "The RP2040 is still holding the I2C lock after being asked to be reprogrammed this boot"
+        );
+        return;
+    }
+    if let Err(e) = fs::write(marker, b"") {
+        error!("Failed to write '{}': {e}", marker.display());
+        return;
+    }
+    match fs::write(program_file, b"") {
+        Ok(()) => error!(
+            "The RP2040 is holding the I2C lock, so it will be reprogrammed on the next start"
+        ),
+        Err(e) => error!("Failed to write '{}': {e}", program_file.display()),
+    }
+}
+
 pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
     // Check if the file indicating that the RP2040 needs to be programmed.
     // This is used to save time when setting up cameras
@@ -184,8 +332,11 @@ pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
     } else if program_rp2040_file.exists() {
         println!("Program RP2040 because /etc/cacophony/program_rp2040 exists");
         match program_rp2040() {
+            // The programmer's service removes the request itself once the firmware is
+            // verified, so it may already be gone.
             Ok(()) => match fs::remove_file(program_rp2040_file) {
                 Ok(()) => process::exit(0),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => process::exit(0),
                 Err(e) => {
                     error!(
                         "Failed to remove 'program_rp2040' \
@@ -199,6 +350,119 @@ pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
                 process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod programmer_tests {
+    use super::*;
+
+    #[test]
+    fn the_programmer_runs_as_its_own_service() {
+        let line = programmer_command_line(&["--elf", "/etc/cacophony/rp2040-firmware.elf"]);
+        assert!(line.contains(&"--wait".to_string()));
+        assert!(line.contains(&"--collect".to_string()));
+        assert!(line.contains(&format!("--unit={PROGRAMMER_UNIT}")));
+        // The log capture is stopped before it and started after it, by the service itself.
+        assert!(line.iter().any(|a| a.starts_with("--property=ExecStartPre=")
+            && a.contains("stop")
+            && a.contains(RP2040_LOG_SERVICE)));
+        assert!(line.iter().any(|a| a.starts_with("--property=ExecStopPost=")
+            && a.contains("start")
+            && a.contains(RP2040_LOG_SERVICE)));
+        // Firmware programming also clears its own request once it has been verified.
+        assert!(line.iter().any(|a| a.starts_with("--property=ExecStopPost=")
+            && a.contains("SERVICE_RESULT")
+            && a.contains(PROGRAM_RP2040_FILE)));
+        // Then the command and its own arguments, in order.
+        let command = line.iter().position(|a| a == "tc2-hat-rp2040").unwrap();
+        assert_eq!(line[command - 1], "--");
+        assert_eq!(
+            &line[command + 1..],
+            &["--elf".to_string(), "/etc/cacophony/rp2040-firmware.elf".to_string()]
+        );
+    }
+
+    #[test]
+    fn sees_a_programmer_that_holds_the_lock() {
+        let dir = std::env::temp_dir().join(format!("tc2-agent-prog-lock-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("programming.lock");
+        assert!(!programming_lock_held(&path));
+
+        let programmer =
+            fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).unwrap();
+        programmer.lock().unwrap();
+        assert!(programming_lock_held(&path));
+
+        // It's released when the holder goes away, as it is if the programmer is killed.
+        drop(programmer);
+        assert!(!programming_lock_held(&path));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_that_is_stopping_is_still_busy() {
+        for state in ["active", "activating", "deactivating", "reloading"] {
+            assert!(state_is_busy(state), "{state}");
+        }
+        for state in ["inactive", "failed", "", "inactive\n"] {
+            assert!(!state_is_busy(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn erasing_the_flash_does_not_clear_the_firmware_request() {
+        // --erase-flash writes the program_rp2040 request itself, for afterwards.
+        let line = programmer_command_line(&["--erase-flash"]);
+        assert!(!line.iter().any(|a| a.contains(PROGRAM_RP2040_FILE)));
+    }
+
+    #[test]
+    fn waits_until_the_programmer_has_finished() {
+        let mut checks = 0;
+        let mut pauses = 0;
+        let finished = wait_while(
+            || {
+                checks += 1;
+                checks < 4
+            },
+            || pauses += 1,
+            100,
+        );
+        assert!(finished);
+        assert_eq!(pauses, 3);
+    }
+
+    #[test]
+    fn gives_up_waiting_for_a_programmer_that_never_finishes() {
+        let mut pauses = 0;
+        assert!(!wait_while(|| true, || pauses += 1, 5));
+        assert_eq!(pauses, 5);
+    }
+}
+
+#[cfg(test)]
+mod stuck_i2c_lock_tests {
+    use super::*;
+
+    #[test]
+    fn asks_for_a_reprogram_once_per_boot() {
+        let dir = std::env::temp_dir().join(format!("tc2-agent-stuck-lock-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let program_file = dir.join("program_rp2040");
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_file(&program_file);
+
+        request_reprogram_for_stuck_i2c_lock_at(&marker, &program_file);
+        assert!(program_file.exists());
+
+        // Reprogramming (which removes the file) didn't release the lock: don't ask again.
+        fs::remove_file(&program_file).unwrap();
+        request_reprogram_for_stuck_i2c_lock_at(&marker, &program_file);
+        assert!(!program_file.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
