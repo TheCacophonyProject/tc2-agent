@@ -1,4 +1,5 @@
 use crate::EXPECTED_ATTINY_FIRMWARE_VERSION;
+use crate::program_rp2040::request_reprogram_for_stuck_i2c_lock;
 use byteorder::{BigEndian, ByteOrder};
 use crc::{Algorithm, Crc};
 use log::error;
@@ -8,6 +9,13 @@ use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+/// What tc2-hat-i2c replies with when it couldn't get the I2C lock (GPIO13), because the
+/// RP2040 is holding it.
+const I2C_BUSY_ERROR_NAME: &str = "org.cacophony.i2c.BusyTimeout";
+const I2C_BUSY: &str = "Dbus error: I2C bus busy";
+/// While the lock is held, requests queue up in tc2-hat-i2c and each waits out its own timeout.
+/// Most replies therefore arrive after our 1s wait has expired, and only the first is a BusyTimeout.
+const DBUS_NO_REPLY: &str = "Timed out waiting for response from Dbus service";
 pub const ATTINY_REG_TC2_AGENT_STATE: u8 = 0x07;
 pub const ATTINY_REG_VERSION: u8 = 0x01;
 const CRC_AUG_CCITT: Algorithm<u16> = Algorithm {
@@ -40,12 +48,24 @@ pub fn dbus_attiny_command(
 ) -> Result<u8, &'static str> {
     let max_attempts = 10;
     let retry_delay = Duration::from_secs(2);
+    let mut lock_stuck_attempts = 0;
 
     for attempt in 1..=max_attempts {
         match dbus_attiny_command_attempt(conn, command, value) {
             Ok(result) => return Ok(result),
             Err(e) => {
+                if e == I2C_BUSY || e == DBUS_NO_REPLY {
+                    lock_stuck_attempts += 1;
+                }
                 if attempt == max_attempts {
+                    if lock_stuck_attempts >= max_attempts / 2 {
+                        // The I2C bus has been busy, or not answering, for most of this time,
+                        // which is the RP2040 holding the I2C lock. Nothing here
+                        // can talk to the ATtiny until it lets go, and it won't if it isn't
+                        // running a working firmware (such as after an interrupted
+                        // reprogram), so have the next start program it, which resets it.
+                        request_reprogram_for_stuck_i2c_lock();
+                    }
                     return Err("Max attempts reached: failed to execute i2c dbus command");
                 }
                 error!(
@@ -126,7 +146,13 @@ pub fn dbus_attiny_command_attempt(
                 MessageType::Error => {
                     let reply_id = message.dynheader.response_serial.unwrap();
                     if reply_id == id {
-                        return Err("Dbus error");
+                        return if message.dynheader.error_name.as_deref()
+                            == Some(I2C_BUSY_ERROR_NAME)
+                        {
+                            Err(I2C_BUSY)
+                        } else {
+                            Err("Dbus error")
+                        };
                     }
                 }
                 _ => {}
@@ -134,7 +160,7 @@ pub fn dbus_attiny_command_attempt(
         }
         attempts += 1;
         if attempts == 100 {
-            return Err("Timed out waiting for response from Dbus service");
+            return Err(DBUS_NO_REPLY);
         }
     }
 }

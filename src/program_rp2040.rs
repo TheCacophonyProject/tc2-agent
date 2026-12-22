@@ -167,6 +167,42 @@ pub fn erase_rp2040_flash_and_exit(emulated_rp2040: bool) -> ! {
     }
 }
 
+/// Created once per boot (it lives in /run) when we reprogram the RP2040 because it held the
+/// I2C lock. If reprogramming doesn't release the lock, this stops tc2-agent from reprogramming
+/// the RP2040 again on every restart.
+const STUCK_I2C_LOCK_REPROGRAM_MARKER: &str = "/run/tc2-agent-stuck-i2c-lock-reprogram";
+const PROGRAM_RP2040_FILE: &str = "/etc/cacophony/program_rp2040";
+
+/// The RP2040 shares the I2C bus to the ATtiny with the Pi, and pulls the lock (GPIO13) low
+/// while it is using the bus. If it holds the lock for as long as tc2-agent keeps retrying,
+/// its firmware isn't working, and reprogramming fixes that (it resets the RP2040 first). This
+/// requests that, once per boot, using the same file that makes the next start program it.
+pub fn request_reprogram_for_stuck_i2c_lock() {
+    request_reprogram_for_stuck_i2c_lock_at(
+        Path::new(STUCK_I2C_LOCK_REPROGRAM_MARKER),
+        Path::new(PROGRAM_RP2040_FILE),
+    );
+}
+
+fn request_reprogram_for_stuck_i2c_lock_at(marker: &Path, program_file: &Path) {
+    if marker.exists() {
+        error!(
+            "The RP2040 is still holding the I2C lock after being asked to be reprogrammed this boot"
+        );
+        return;
+    }
+    if let Err(e) = fs::write(marker, b"") {
+        error!("Failed to write '{}': {e}", marker.display());
+        return;
+    }
+    match fs::write(program_file, b"") {
+        Ok(()) => error!(
+            "The RP2040 is holding the I2C lock, so it will be reprogrammed on the next start"
+        ),
+        Err(e) => error!("Failed to write '{}': {e}", program_file.display()),
+    }
+}
+
 pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
     // Check if the file indicating that the RP2040 needs to be programmed.
     // This is used to save time when setting up cameras
@@ -199,6 +235,30 @@ pub fn check_if_rp2040_needs_programming(emulated_rp2040: bool) {
                 process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stuck_i2c_lock_tests {
+    use super::*;
+
+    #[test]
+    fn asks_for_a_reprogram_once_per_boot() {
+        let dir = std::env::temp_dir().join(format!("tc2-agent-stuck-lock-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let program_file = dir.join("program_rp2040");
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_file(&program_file);
+
+        request_reprogram_for_stuck_i2c_lock_at(&marker, &program_file);
+        assert!(program_file.exists());
+
+        // Reprogramming (which removes the file) didn't release the lock: don't ask again.
+        fs::remove_file(&program_file).unwrap();
+        request_reprogram_for_stuck_i2c_lock_at(&marker, &program_file);
+        assert!(!program_file.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
