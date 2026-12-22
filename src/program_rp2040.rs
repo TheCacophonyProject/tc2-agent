@@ -390,7 +390,8 @@ mod programmer_tests {
         let path = dir.join("programming.lock");
         assert!(!programming_lock_held(&path));
 
-        let programmer = fs::OpenOptions::new().create(true).write(true).open(&path).unwrap();
+        let programmer =
+            fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).unwrap();
         programmer.lock().unwrap();
         assert!(programming_lock_held(&path));
 

@@ -74,7 +74,7 @@ pub fn dbus_attiny_command(
                 }
                 // The first few failures and then every 10th, so a service that is slow to
                 // start doesn't fill the log.
-                if attempt <= 3 || attempt % 10 == 0 {
+                if attempt <= 3 || attempt.is_multiple_of(10) {
                     error!(
                         "Attempt to call command {command} \
                         with value {value:?} failed. {attempt}: {e}. \
