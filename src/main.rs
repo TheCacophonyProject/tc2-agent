@@ -41,7 +41,7 @@ use crate::device_config::watch_local_config_file_changes;
 use crate::device_config::{DeviceConfig, timezone_name};
 use crate::frame_socket_server::spawn_frame_socket_server_thread;
 use crate::mode_config::ModeConfig;
-use crate::program_rp2040::check_if_rp2040_needs_programming;
+use crate::program_rp2040::{check_if_rp2040_needs_programming, wait_for_programmer_to_finish};
 use crate::recording_state::RecordingState;
 use log::{error, info, warn};
 use rustbus::connection::Timeout;
@@ -124,6 +124,9 @@ fn main() {
     let is_emulated_rp2040 = emulated_rp2040_path.is_some();
 
     check_for_sufficient_free_disk_space();
+    // A programmer started by an earlier tc2-agent keeps going if that one was restarted, and
+    // needs the RUN and BOOT pins to itself, which this uses as soon as it starts.
+    wait_for_programmer_to_finish();
     check_if_rp2040_needs_programming(is_emulated_rp2040);
 
     let device_config = DeviceConfig::load_from_fs();
