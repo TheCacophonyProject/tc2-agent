@@ -84,6 +84,8 @@ pub fn open(emulated: Option<&Path>, spi_speed_mhz: u32) -> (TransferPort, Rp204
     }
 }
 
+const RP2040_RESET_PULSE: Duration = Duration::from_millis(100);
+
 /// The part of the link used for transfers: waiting for the RP2040's ping, then
 /// reading the transfer and writing the reply.
 pub enum TransferPort {
@@ -279,7 +281,7 @@ impl Rp2040Control {
         matches!(self, Rp2040Control::Emulated(_))
     }
 
-    /// Restarts the RP2040. On hardware, this holds the run pin low for a second.
+    /// Restarts the RP2040. On hardware, this holds the run pin low for `RP2040_RESET_PULSE`.
     pub fn restart(&mut self) {
         info!("Restarting rp2040");
         match self {
@@ -289,7 +291,7 @@ impl Rp2040Control {
                     sleep(Duration::from_millis(1000));
                 }
                 run_pin.set_low();
-                sleep(Duration::from_millis(1000));
+                sleep(RP2040_RESET_PULSE);
                 run_pin.set_high();
             }
             Rp2040Control::Emulated(link) => {
